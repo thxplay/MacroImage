@@ -1,0 +1,20 @@
+# personal data: flows, captured images, logs, backups
+config.json
+config*.json
+*.tmp
+templates/
+klik_ulang/
+reclicks/
+tidak_ketemu/
+not_found/
+debug/
+macro_log.txt
+*.log
+# build output (the exe is published as a GitHub Release asset)
+*.exe
+updates/
+build/
+dist/
+*.spec
+__pycache__/
+_macroimage_update.cmd

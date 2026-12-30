@@ -304,6 +304,48 @@ def build_scaled(tpl, multiscale=False, scale_min=0.7, scale_max=1.3, steps=7, e
     return out or [(1.0, tpl)]
 
 
+WIDE_RATIO = 5.0  # gambar selebar >= 5x tingginya (kotak dropdown / baris menu)
+
+
+def core_crop(img_bgr):
+    """
+    Kotak lebar (mis. dropdown "Instagram Likes        ⌄"): lebarnya ikut lebar jendela browser,
+    jadi di PC lain tidak cocok walau tulisannya sama. Ambil bagian isinya saja (tulisan utama),
+    buang ruang kosong & ikon kecil di ujung. Return potongan BGR atau None kalau tidak perlu.
+    """
+    h, w = img_bgr.shape[:2]
+    if h < 10 or w < WIDE_RATIO * h:
+        return None
+    g = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    bg = np.median(np.concatenate([g[0], g[-1], g[:, 0], g[:, -1]]))
+    ink = np.abs(g - bg) > 40  # piksel tulisan / ikon
+    cols = ink.sum(axis=0) > 0
+    if cols.sum() < 4:
+        return None
+    # kelompok kolom berisi, dipisah celah >= tinggi gambar
+    groups, start, gap = [], None, 0
+    for x, on in enumerate(cols):
+        if on:
+            if start is None:
+                start = x
+            gap, last = 0, x
+        elif start is not None:
+            gap += 1
+            if gap >= h:
+                groups.append((start, last))
+                start = None
+    if start is not None:
+        groups.append((start, last))
+    x0, x1 = max(groups, key=lambda a: a[1] - a[0])  # kelompok terlebar = tulisan
+    if x1 - x0 < 2 * h * 0.6 or (x1 - x0) > 0.85 * w:
+        return None  # isinya sudah memenuhi kotak / terlalu sedikit
+    rows = np.where(ink[:, x0:x1 + 1].sum(axis=1) > 0)[0]
+    y0, y1 = int(rows.min()), int(rows.max())
+    m = max(3, h // 6)
+    crop = img_bgr[max(0, y0 - m):min(h, y1 + m + 1), max(0, x0 - m):min(w, x1 + m + 1)]
+    return crop.copy() if crop.shape[0] >= 8 and crop.shape[1] >= 12 else None
+
+
 COLOR_REJECTS = []  # [(waktu, skor, posisi)] kecocokan yang ditolak karena warnanya beda
 
 
@@ -364,6 +406,24 @@ def find_matches(hay, scaled, threshold, find_all=False, max_hits=20, check_colo
 def step_images(t):
     """Semua file gambar 1 step: gambar utama + alternatif (OR)."""
     return [p for p in [t.get("path")] + list(t.get("alts", [])) if p]
+
+
+def group_count(group):
+    """Jumlah gambar asli di 1 step (versi 'tulisan saja' tidak dihitung)."""
+    return len({getattr(s, "src", i) for i, s in enumerate(group)})
+
+
+def alt_no(group, k):
+    """Nomor gambar asli (0 = gambar utama) untuk hasil find_group dengan alt_index k."""
+    return getattr(group[k], "src", k)
+
+
+def alt_tag(group, k, word="OR image"):
+    n = alt_no(group, k)
+    core = " text only" if getattr(group[k], "core", False) else ""
+    if group_count(group) > 1:
+        return f" [{word} {n + 1}{',' if core else ''}{core}]"
+    return f" [{core.strip()}]" if core else ""
 
 
 def find_group(screen, group, threshold, find_all=False):
@@ -455,7 +515,7 @@ class MacroWorker(threading.Thread):
         return None
 
     # ---------------- persiapan gambar ----------------
-    def build_group(self, paths, fs, multi_src=None):
+    def build_group(self, paths, fs, multi_src=None, core=True):
         ms = multi_src or fs
         group = []
         for p in paths:
@@ -469,6 +529,8 @@ class MacroWorker(threading.Thread):
             facs = sorted({1.0, round(cur / 96, 3)}) if src is None else [round(cur / src, 3)]
             if src is None and cur == 96:
                 facs = [1.0]
+            zoom = getattr(self, "zoom", 1.0) or 1.0  # zoom halaman yang terukur di layar ini
+            facs = sorted({round(f * zoom, 3) for f in facs})
             smin, smax, steps = ms["scale_min"], ms["scale_max"], ms["scale_steps"]
             if max(img.shape[:2]) < SMALL_TPL:
                 # ikon kecil (mis. hati / ×): kalau diperkecil jadi mirip banyak bentuk lain
@@ -482,7 +544,15 @@ class MacroWorker(threading.Thread):
                                          steps, extra=extra))
             if any(abs(f - 1.0) > 0.03 for f in facs):
                 sc.relax = 0.05  # gambar diperbesar/diperkecil tidak 100% identik -> akurasi -5%
+            sc.src = len(group)
             group.append(sc)
+            cimg = core_crop(img) if core else None
+            if cimg is not None:
+                # versi "tulisan saja" untuk kotak lebar: ukuran tulisan tetap, jadi dikunci 0.9x-1.1x
+                cs = Scaled(build_scaled(prep(cimg, fs["grayscale"]), False,
+                                         extra=[f * k for f in facs for k in (0.9, 1.0, 1.1)]))
+                cs.relax, cs.core, cs.src = sc.relax, True, sc.src
+                group.append(cs)
         return group
 
     def load_steps(self, templates, fs):
@@ -540,7 +610,7 @@ class MacroWorker(threading.Thread):
                        trig=len(trigger) if trigger else 0)
         if n and seq:
             self.log("Step order" + (f" '{label}'" if label else "") + ": " + " -> ".join(
-                f"{i + 1}.{t['name']}" + (f" (OR {len(g)} images)" if len(g) > 1 else "")
+                f"{i + 1}.{t['name']}" + (f" (OR {group_count(g)} images)" if group_count(g) > 1 else "")
                 for i, (t, g) in enumerate(loaded)))
 
         scrolls = 0  # berapa kali sudah scroll di step ini
@@ -583,7 +653,7 @@ class MacroWorker(threading.Thread):
                 return None
             x, y, w, h, score, scale, k = th2[0]
             cx, cy = ox + x + w // 2, oy + y + h // 2
-            alt = f" (image {k + 1})" if len(trigger) > 1 else ""
+            alt = alt_tag(trigger, k, "image")
             self.log(f"Trigger image{alt} found {score:.0%} at ({cx},{cy}) -> switching")
             if trigger_click:
                 mouse_click(cx, cy, self.s["button"], self.s["double"])
@@ -658,7 +728,7 @@ class MacroWorker(threading.Thread):
                     if_wait["since"] = now
                 waited = now - if_wait["since"]
                 if waited < IF_GRACE or now - if_wait["last"] < IF_GAP:
-                    self.set_state(action=f"Checking {len(ng)} OR images of '{nt['name']}' first…" if len(ng) > 1
+                    self.set_state(action=f"Checking {group_count(ng)} OR images of '{nt['name']}' first…" if group_count(ng) > 1
                                    else f"Checking '{nt['name']}' first…")
                     r = self.wait(0.3, start)
                     if r:
@@ -674,7 +744,7 @@ class MacroWorker(threading.Thread):
                 x, y = self.do_scroll(t, down)
                 if_wait["last"] = time.time()
                 self.set_state(action=f"IF '{nt['name']}' not found → scroll {'⇣' if down else '⇡'} ({scrolls}x)")
-                self.log(f"Step {step + 1}: {'all ' + str(len(ng)) + ' OR images of ' if len(ng) > 1 else ''}"
+                self.log(f"Step {step + 1}: {'all ' + str(group_count(ng)) + ' OR images of ' if group_count(ng) > 1 else ''}"
                          f"'{nt['name']}' not present -> scroll "
                          f"{'down' if down else 'up'} at ({x},{y}) [{scrolls}x]")
                 r = self.wait(fs["interval"] / 1000.0, start)
@@ -738,7 +808,7 @@ class MacroWorker(threading.Thread):
                     if best:
                         b = best[0]
                         debug_boxes.append((t["name"], b, b[4] >= thr))
-                        self.log(f"  [record] loop {self.tot_loops} '{t['name']}' image#{b[6] + 1}: best score "
+                        self.log(f"  [record] loop {self.tot_loops} '{t['name']}' image#{alt_no(group, b[6]) + 1}: best score "
                                  f"{b[4]:.0%} @{b[5]:.2f}x at ({ox + b[0] + b[2] // 2},{oy + b[1] + b[3] // 2})"
                                  f" {'>= ' if b[4] >= thr else '< '}{thr:.0%}")
 
@@ -776,7 +846,7 @@ class MacroWorker(threading.Thread):
                     self.tot_clicks += 1
                     my_clicks += 1
                     clicked_this_loop = True
-                    alt = f" [OR image {k + 1}]" if len(group) > 1 else ""
+                    alt = alt_tag(group, k)
                     where = f"Step {step + 1}" if seq else f"Loop {loops}"
                     self.log(f"{where}: '{t['name']}'{alt} match {score:.0%} "
                              f"(scale {scale:.2f}x) -> click ({cx},{cy})")
@@ -846,26 +916,33 @@ class MacroWorker(threading.Thread):
         start = None
         try:
             self.adapt_screen()
+
+            def load_all():
+                """Siapkan semua gambar (ukurannya ikut skala layar & zoom halaman yang terukur)."""
+                if self.mother is None:
+                    return self.load_steps(self.templates, self.s), None
+                stages = []
+                for st in self.mother:
+                    fs = st["settings"]
+                    stage = dict(st)
+                    stage["loaded"] = self.load_steps(st["templates"], fs)
+                    stage["trig_group"] = self.build_group(st.get("trigger", []), fs, multi_src=self.s, core=False)
+                    stage["trans_loaded"] = (self.load_steps(st["trans_templates"], st["trans_settings"])
+                                             if st.get("trans_templates") else [])
+                    stage["after_loaded"] = (self.load_steps(st["after_templates"], st["after_settings"])
+                                             if st.get("after_templates") else [])
+                    stage["avoid_group"] = self.build_group(st.get("avoid", []), fs, multi_src=self.s, core=False)
+                    stages.append(stage)
+                return None, stages
+
+            loaded, stages = load_all()
             if self.mother is None:
-                loaded = self.load_steps(self.templates, self.s)
                 if not loaded:
                     self.log("[!] No active target images.")
                     return
                 first_names = [t["name"] for t, _ in loaded]
                 self.set_state(m_on=False)
             else:
-                stages = []
-                for st in self.mother:
-                    fs = st["settings"]
-                    stage = dict(st)
-                    stage["loaded"] = self.load_steps(st["templates"], fs)
-                    stage["trig_group"] = self.build_group(st.get("trigger", []), fs, multi_src=self.s)
-                    stage["trans_loaded"] = (self.load_steps(st["trans_templates"], st["trans_settings"])
-                                             if st.get("trans_templates") else [])
-                    stage["after_loaded"] = (self.load_steps(st["after_templates"], st["after_settings"])
-                                             if st.get("after_templates") else [])
-                    stage["avoid_group"] = self.build_group(st.get("avoid", []), fs, multi_src=self.s)
-                    stages.append(stage)
                 first_names = [t["name"] for t, _ in stages[0]["loaded"]]
                 self.set_state(m_on=True, m_total=len(stages), m_stage=0, m_kind="flow",
                                m_label=stages[0]["flow"], m_round=0)
@@ -893,6 +970,13 @@ class MacroWorker(threading.Thread):
                 if self.stop_event.wait(delay):
                     reason = "cancelled"
                     return
+
+            # zoom halaman diukur setelah hitung mundur (halaman web sudah terlihat)
+            if self.measure_zoom() != 1.0:
+                loaded, stages = load_all()
+            if self.stop_event.is_set():
+                reason = "cancelled"
+                return
 
             start = time.time()
             self.last_pos = get_cursor()
@@ -937,12 +1021,105 @@ class MacroWorker(threading.Thread):
                           for k in ("settings", "trans_settings", "after_settings")]
         dropped = False
         for fs in fss:
-            if fs and fs.get("region") and not same_screen(fs.get("region_screen"), cur):
-                dropped = fs.get("region_screen") or LEGACY_SCREEN
-                fs["region"] = None
+            if not fs or not fs.get("region") or same_screen(fs.get("region_screen"), cur):
+                continue
+            l, t, r, b = fs["region"]
+            fits = (l >= cur["l"] and t >= cur["t"] and r <= cur["l"] + cur["w"] and b <= cur["t"] + cur["h"])
+            if fs.get("region_screen") is None and fits:
+                continue  # area versi lama (tanpa info layar) yang muat di layar ini: tetap dipakai
+            dropped = fs.get("region_screen") or LEGACY_SCREEN
+            fs["region"] = None
         if dropped:
             self.log(f"   ⚠ The search area was picked on another screen ({screen_text(dropped)}) "
                      f"-> searching the FULL screen. Tip: pick the area again on this PC (📍 Pick area).")
+
+    def measure_zoom(self):
+        """Zoom halaman (mis. zoom browser 90%): diukur dari layar sekarang. Return faktor zoom."""
+        self.zoom = 1.0
+        self.set_state(action="Measuring page zoom…")
+        t0 = time.time()
+        z = self.calibrate_zoom([p for t in (self.templates or []) for p in step_images(t)] +
+                                [p for st in (self.mother or []) for key in ("templates", "trans_templates",
+                                                                              "after_templates")
+                                 for t in st.get(key) or [] for p in step_images(t)] +
+                                [p for st in (self.mother or []) for p in st.get("trigger") or []])
+        if z != 1.0:
+            self.zoom = z
+            self.log(f"   🔍 Page zoom here is about {z:.0%} of the captured images "
+                     f"(browser zoom?) -> searching at {z:.2f}x size, accuracy -5%. "
+                     f"Tip: set the browser zoom to the same as the PC where the images were taken (Ctrl+0 = 100%).")
+        self._zoom_secs = time.time() - t0
+        return self.zoom
+
+    BROWSER_ZOOMS = (0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0)
+
+    def calibrate_zoom(self, paths):
+        """
+        Ukur zoom halaman di layar sekarang (mis. zoom browser 90% di laptop lain): cari beberapa gambar
+        di banyak ukuran; kalau >= 2 gambar sepakat di ukuran yang sama -> itu zoom-nya. Return faktor (1.0 = sama).
+        """
+        cur = system_dpi()
+        cands = []
+        for p in dict.fromkeys(paths):
+            img = imread_unicode(p)
+            # gambar lebar/besar lebih jelas ukurannya daripada ikon kecil
+            if img is None or img.shape[1] < 60 or img.shape[0] < 14 or max(img.shape[:2]) > 700:
+                continue
+            cands.append((cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cur / (image_dpi(p) or 96)))
+        cands.sort(key=lambda c: c[0].shape[1] * c[0].shape[0], reverse=True)
+        cands = cands[:40]  # yang terbesar dulu (paling jelas ukurannya)
+        if len(cands) < 2:
+            return 1.0
+        shot, _, _ = grab(self.s.get("region") if self.s.get("region") else None)
+        scr = cv2.cvtColor(np.array(shot), cv2.COLOR_RGB2GRAY)
+        half = cv2.resize(scr, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+
+        def score(img, tg, s):
+            w, h = int(round(tg.shape[1] * s)), int(round(tg.shape[0] * s))
+            if w < 8 or h < 6 or w >= img.shape[1] or h >= img.shape[0]:
+                return 0.0, (0, 0)
+            r = cv2.matchTemplate(img, cv2.resize(tg, (w, h), interpolation=cv2.INTER_AREA if s < 1 else
+                                                  cv2.INTER_CUBIC), cv2.TM_CCOEFF_NORMED)
+            _, mx, _, loc = cv2.minMaxLoc(r)
+            return mx, loc
+
+        found = []
+        for tg, base in cands:
+            if self.stop_event.is_set():
+                return 1.0
+            # kasar: setengah resolusi, langkah 6%
+            coarse = (0.0, 1.0, (0, 0))
+            for z in np.arange(0.66, 1.53, 0.06):
+                mx, loc = score(half, tg, base * z * 0.5)
+                if mx > coarse[0]:
+                    coarse = (mx, z, loc)
+            if coarse[0] < 0.6:
+                continue
+            # halus: resolusi penuh, hanya di sekitar posisi hasil kasar
+            th, tw = tg.shape[:2]
+            zc = coarse[1]
+            mgx, mgy = int(tw * base * 0.15) + 24, int(th * base * 0.15) + 24
+            x0, y0 = max(0, coarse[2][0] * 2 - mgx), max(0, coarse[2][1] * 2 - mgy)
+            x1 = min(scr.shape[1], coarse[2][0] * 2 + int(tw * base * (zc + 0.08)) + mgx)
+            y1 = min(scr.shape[0], coarse[2][1] * 2 + int(th * base * (zc + 0.08)) + mgy)
+            win = scr[y0:y1, x0:x1]
+            fine = max((score(win, tg, base * z)[0], z) for z in np.arange(zc - 0.06, zc + 0.061, 0.01))
+            if fine[0] >= 0.82:
+                found.append(fine)
+                zs_ = sorted(z for _, z in found)
+                if sum(1 for z in zs_ if abs(z - fine[1]) <= 0.03) >= 3:
+                    break  # 3 gambar sudah sepakat
+        if len(found) < 2:
+            return 1.0
+        zs = sorted(z for _, z in found)
+        med = zs[len(zs) // 2]
+        agree = [z for z in zs if abs(z - med) <= 0.03]
+        if len(agree) < 2:
+            return 1.0
+        z = float(np.mean(agree))
+        snap = min(self.BROWSER_ZOOMS, key=lambda b: abs(b - z))
+        z = snap if abs(snap - z) <= 0.025 else round(z, 3)
+        return 1.0 if abs(z - 1.0) <= 0.03 else z
 
     def scroll_point(self, t):
         """
@@ -951,10 +1128,10 @@ class MacroWorker(threading.Thread):
         """
         x, y = t["scroll_pos"]
         cur = getattr(self, "screen", None) or screen_info()
-        if same_screen(t.get("scroll_screen"), cur):
+        if same_screen(t.get("scroll_screen"), cur) and (getattr(self, "zoom", 1.0) or 1.0) == 1.0:
             return x, y, ""
         key = id(t)
-        found = self.locate_area(t.get("scroll_img"), t.get("scroll_screen"))
+        found = self.locate_area(t.get("scroll_img"), t.get("scroll_screen"), getattr(self, "zoom", 1.0) or 1.0)
         if found:
             self._scroll_found = getattr(self, "_scroll_found", {})
             self._scroll_found[key] = found
@@ -962,6 +1139,8 @@ class MacroWorker(threading.Thread):
         prev = getattr(self, "_scroll_found", {}).get(key)
         if prev:
             return prev[0], prev[1], " (area found earlier)"
+        if t.get("scroll_screen") is None and cur["l"] <= x < cur["l"] + cur["w"] and cur["t"] <= y < cur["t"] + cur["h"]:
+            return x, y, ""  # titik versi lama yang masih di dalam layar ini
         if self.last_click:
             area = t.get("scroll_area")
             down = 120
@@ -971,7 +1150,7 @@ class MacroWorker(threading.Thread):
         return x, y, ""
 
     @staticmethod
-    def locate_area(img_path, src_screen):
+    def locate_area(img_path, src_screen, zoom=1.0):
         """Cari foto area scroll di layar sekarang. Return (x, y) tengah area, atau None."""
         if not img_path or not os.path.exists(img_path):
             return None
@@ -983,7 +1162,7 @@ class MacroWorker(threading.Thread):
         tg = cv2.cvtColor(tpl, cv2.COLOR_BGR2GRAY)
         k = 0.5  # cari di setengah resolusi supaya cepat
         scr = cv2.resize(scr, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
-        f0 = system_dpi() / int((src_screen or LEGACY_SCREEN).get("dpi", 96))
+        f0 = system_dpi() / int((src_screen or LEGACY_SCREEN).get("dpi", 96)) * zoom
         best = None
         for f in sorted({round(f0 * m, 3) for m in (0.85, 0.92, 1.0, 1.08, 1.15)} | {1.0}):
             w, h = int(tg.shape[1] * f * k), int(tg.shape[0] * f * k)
@@ -1061,7 +1240,7 @@ class MacroWorker(threading.Thread):
             if time.time() - self._avoid_logged.get(key, 0) > 10:
                 self._avoid_logged[key] = time.time()
                 self.log(f"  🚫 '{name}' at ({ox + int(cx)},{oy + int(cy)}) = DO-NOT-CLICK image "
-                         f"#{block[6] + 1} ({block[4]:.0%}) -> not clicked")
+                         f"#{alt_no(self.avoid_group, block[6]) + 1} ({block[4]:.0%}) -> not clicked")
                 self.set_state(action="🚫 Do not click → skipped")
         return kept
 
@@ -1406,7 +1585,7 @@ class RegionSelector:
 # --------------------------------------------------------------------------
 APP_NAME = "Macro Image"
 BRAND = "THXPLAY"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 
 
 # ---------------- auto update ----------------
@@ -3456,21 +3635,22 @@ class App:
         self.root.update()
         time.sleep(0.35)
         try:
-            img, ox, oy = grab(self.region)
+            reg = self.region if same_screen(self.region_screen, screen_info()) else None
+            img, ox, oy = grab(reg)
         finally:
             for x in reversed(wins):
                 x.deiconify()
         s = self.collect_settings()
         screen = prep(cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR), s["grayscale"])
-        group = [build_scaled(prep(x, s["grayscale"]), s["multiscale"], s["scale_min"], s["scale_max"],
-                              s["scale_steps"]) for x in tpls if x is not None]
+        group = MacroWorker([], s, lambda m: None, lambda: None).build_group(
+            [p for p, x in zip(step_images(t), tpls) if x is not None], s)
         thr = tpl_threshold(t, s["threshold"])
         t0 = time.time()
         hits = find_group(screen, group, thr, find_all=True)
         dt = time.time() - t0
         if hits:
             x, y, w, h, sc, k, alt = hits[0]
-            which = (" via the main image" if alt == 0 else f" via OR image #{alt}") if len(group) > 1 else ""
+            which = alt_tag(group, alt).replace("[", "(").replace("]", ")")
             msg = (f"Found{which}. Similarity {sc:.0%} (size {k:.2f}x) at "
                    f"({ox + x + w // 2}, {oy + y + h // 2}). Search time {dt:.2f} s.")
             self.log(f"Test '{t['name']}': {msg}")

@@ -1453,18 +1453,25 @@ def read_update_manifest(source):
     return data
 
 
-def fetch_update_file(manifest, dest):
-    """Unduh / salin exe baru ke dest, cek ukuran & sha256. Raise kalau gagal."""
+def fetch_update_file(manifest, dest, prog=None):
+    """Unduh / salin exe baru ke dest, cek ukuran & sha256. prog: dict diisi got/total (byte). Raise kalau gagal."""
     import hashlib
     import urllib.request
     ref = manifest["_file_ref"]
     tmp = dest + ".part"
+    prog = prog if prog is not None else {}
     if _is_url(ref):
         req = urllib.request.Request(ref, headers={"User-Agent": "MacroImage-updater"})
-        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
-            shutil.copyfileobj(r, f)
+        src = urllib.request.urlopen(req, timeout=60)
+        prog["total"] = int(src.headers.get("Content-Length") or 0)
     else:
-        shutil.copyfile(ref, tmp)
+        src = open(ref, "rb")
+        prog["total"] = os.path.getsize(ref)
+    prog["got"] = 0
+    with src, open(tmp, "wb") as f:
+        for chunk in iter(lambda: src.read(1 << 18), b""):
+            f.write(chunk)
+            prog["got"] += len(chunk)
     if os.path.getsize(tmp) < 1_000_000:
         os.remove(tmp)
         raise ValueError("the downloaded file is too small to be the app")
@@ -4328,17 +4335,47 @@ class App:
         if not getattr(sys, "frozen", False):
             messagebox.showinfo(APP_NAME, "Running from source (.py): replace macro_image.py by hand.", parent=par)
             return
+        if getattr(self, "_updating", False):
+            return
+        self._updating = True
         exe = os.path.abspath(sys.executable)
         new = os.path.join(os.path.dirname(exe), "MacroImage_update.exe")
-        try:
-            self.status.configure(text="Downloading update…")
-            self.root.update_idletasks()
-            fetch_update_file(manifest, new)
-        except Exception as e:
-            self.log(f"🔄 Update failed: {e}")
-            messagebox.showerror(APP_NAME, f"Update failed:\n{e}", parent=par)
-            self.status.configure(text="Ready  ·  F7 start  ·  F8 stop")
-            return
+        prog = {"got": 0}
+        self.btn_start.configure(state="disabled")
+        self.log(f"🔄 Downloading v{manifest.get('version')}…")
+
+        def work():  # unduh di thread terpisah supaya jendela tidak "Not Responding"
+            try:
+                fetch_update_file(manifest, new, prog)
+                res = None
+            except Exception as e:
+                res = e
+            self.root.after(0, lambda: finish(res))
+
+        def tick():
+            if not getattr(self, "_updating", False):
+                return
+            mb = prog["got"] / 1048576
+            tot = prog.get("total") or 0
+            pct = f" {prog['got'] * 100 // tot}%" if tot else ""
+            self.status.configure(text=f"🔄 Downloading update…{pct}  ({mb:.0f} MB)", text_color="#C4B5FD")
+            self.root.after(300, tick)
+
+        def finish(err):
+            self._updating = False
+            self.btn_start.configure(state="normal")
+            if err is not None:
+                self.log(f"🔄 Update failed: {err}")
+                self.status.configure(text="Ready  ·  F7 start  ·  F8 stop", text_color=MUTED)
+                messagebox.showerror(APP_NAME, f"Update failed:\n{err}", parent=self.root)
+                return
+            self._finish_update(manifest, exe, new)
+
+        threading.Thread(target=work, daemon=True).start()
+        tick()
+
+    def _finish_update(self, manifest, exe, new):
+        import subprocess
         bat = os.path.join(os.path.dirname(exe), "_macroimage_update.cmd")
         write_update_script(bat, exe, new, os.getpid())
         self.log(f"🔄 Installing v{manifest.get('version')} — restarting…")
